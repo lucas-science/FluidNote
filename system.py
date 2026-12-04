@@ -25,6 +25,67 @@ def data_dir():
     return os.path.expanduser("~/.local/share/island-palette")
 
 
+def _launch_command():
+    exe = os.path.abspath(os.environ.get("NUITKA_ONEFILE_BINARY") or sys.argv[0])
+    return [sys.executable, exe] if exe.endswith(".py") else [exe]
+
+
+def _autostart_path():
+    if IS_MAC:
+        return os.path.expanduser("~/Library/LaunchAgents/app.fluidnote.plist")
+    return os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "autostart", "fluidnote.desktop")
+
+
+def autostart_enabled():
+    if IS_WIN:
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run") as key:
+                winreg.QueryValueEx(key, "FluidNote")
+            return True
+        except OSError:
+            return False
+    try:
+        with open(_autostart_path()) as f:
+            return "Hidden=true" not in f.read()
+    except OSError:
+        return False
+
+
+def set_autostart(on):
+    cmd = _launch_command()
+    if IS_WIN:
+        import winreg
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run") as key:
+            if on:
+                winreg.SetValueEx(key, "FluidNote", 0, winreg.REG_SZ, subprocess.list2cmdline(cmd))
+            else:
+                try:
+                    winreg.DeleteValue(key, "FluidNote")
+                except OSError:
+                    pass
+        return
+    path = _autostart_path()
+    if not on:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if IS_MAC:
+        import plistlib
+        with open(path, "wb") as f:
+            plistlib.dump({"Label": "app.fluidnote", "ProgramArguments": cmd, "RunAtLoad": True}, f)
+        return
+    with open(path, "w") as f:
+        f.write(
+            "[Desktop Entry]\nType=Application\nName=FluidNote\nComment=Side panel with to-do list and music\n"
+            f"Exec={' '.join(chr(34) + a + chr(34) for a in cmd)}\nIcon=fluidnote\nTerminal=false\n"
+            "X-GNOME-Autostart-enabled=true\n"
+        )
+
+
 def _run(args, timeout=1.0):
     try:
         return subprocess.run(args, capture_output=True, text=True, timeout=timeout).stdout

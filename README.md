@@ -49,6 +49,8 @@ On macOS, the Dynamic Island and notch utilities give instant access to music an
   - a nightcap late at night.
 
   Click him to make him jump.
+- **Guided tour**: on first launch, Axo walks you through short quests (open the panel, add, check and restore a task, play music) with XP and confetti. Replay it from the tray menu.
+- **Start at login**: one click in the tour or the tray menu.
 - **Unobtrusive**: nothing on screen while the panel is closed, just Axo in the system tray.
 
 ## Download and install

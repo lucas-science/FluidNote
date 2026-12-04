@@ -15,12 +15,29 @@ from PyQt5.QtWidgets import (
 )
 
 import system
+from tour import AUTOSTART, Tour
 
 WIDTH = 190
 INNER = WIDTH - 24
 MARGIN = 14
 DATA_DIR = system.data_dir()
 TODO_FILE = os.path.join(DATA_DIR, "todos.json")
+SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
+NAG_INTERVAL = 3 * 86400
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(settings):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(SETTINGS_FILE, "w") as f:
+        json.dump(settings, f)
 
 STYLE = """
 #card { background: transparent; }
@@ -345,6 +362,7 @@ class AddIcon(QWidget):
 
 class TodoList(QWidget):
     MAX_LIST_HEIGHT = 6 * 44
+    activity = pyqtSignal(str)
 
     def __init__(self):
         super().__init__()
@@ -481,6 +499,7 @@ class TodoList(QWidget):
         self.input.clear()
         self.save()
         self.refresh()
+        self.activity.emit("added")
 
     def toggle(self, task):
         task["done"] = not task["done"]
@@ -495,6 +514,7 @@ class TodoList(QWidget):
                 r.text.setFont(f)
                 r.text.setStyleSheet(f"color: {(TERTIARY if task['done'] else LABEL).name()};")
         self.resort_timer.start()
+        self.activity.emit("done" if task["done"] else "undone")
 
     def rename(self, task, text):
         task["text"] = text
@@ -510,6 +530,7 @@ class TodoList(QWidget):
         self.toast.show()
         self.toast_timer.start()
         self.refresh(focus_index=index if self.focusWidget() is not self.input else None)
+        self.activity.emit("deleted")
 
     def restore(self):
         if not self.undo:
@@ -521,6 +542,7 @@ class TodoList(QWidget):
         self._hide_toast()
         if self.window().isVisible():
             self.focus_row(self.items.index(task))
+        self.activity.emit("restored")
         return True
 
     def _hide_toast(self):
@@ -868,6 +890,7 @@ class Axo:
 
 
 class Palette(QWidget):
+    opened = pyqtSignal()
     PAD = 18
     GAP = 14
     FLARE = 42
@@ -1058,6 +1081,7 @@ class Palette(QWidget):
             self.media.timer.start()
         self.anim_timer.start()
         self._go(1.0, OPEN_SPRING)
+        self.opened.emit()
 
     def dismiss(self):
         if not self.isVisible() or self.closing:
@@ -1124,17 +1148,49 @@ def main():
         print("global shortcut unavailable:", e, file=sys.stderr)
         hint = "no shortcut"
 
+    settings = load_settings()
+    palette.tour = None
+
+    def tour_done():
+        settings["toured"] = True
+        save_settings(settings)
+        palette.tour = None
+
+    def start_tour(step=0, solo=False):
+        if palette.tour:
+            palette.tour.raise_()
+            return
+        palette.tour = Tour(palette, Axo(), hint, step, solo)
+        palette.tour.setAttribute(Qt.WA_DeleteOnClose)
+        palette.tour.finished.connect(tour_done)
+        palette.tour.show()
+
     tray = QSystemTrayIcon(icon, app)
     tray.setToolTip(f"FluidNote ({hint})")
     menu = QMenu()
     menu.addAction(f"Show FluidNote\t{hint}", palette.present)
+    menu.addAction("Take the tour", start_tour)
+    menu.addSeparator()
+    login = menu.addAction("Start at login")
+    login.setCheckable(True)
+    login.toggled.connect(lambda on: on != system.autostart_enabled() and system.set_autostart(on))
+    menu.aboutToShow.connect(lambda: login.setChecked(system.autostart_enabled()))
     menu.addSeparator()
     menu.addAction("Quit", app.quit)
     tray.setContextMenu(menu)
     tray.activated.connect(lambda reason: palette.toggle() if reason == QSystemTrayIcon.Trigger else None)
+    tray.messageClicked.connect(lambda: start_tour(AUTOSTART, True))
     tray.show()
     palette.tray = tray
 
+    if "--tour" in sys.argv or not settings.get("toured"):
+        QTimer.singleShot(600, start_tour)
+    elif not system.autostart_enabled() and time.time() - settings.get("nagged", 0) > NAG_INTERVAL:
+        settings["nagged"] = time.time()
+        save_settings(settings)
+        QTimer.singleShot(4000, lambda: tray.showMessage(
+            "Axo falls asleep at every reboot",
+            "FluidNote doesn't start with your computer yet. Click here to fix it in one second.", icon, 10000))
     if "--show" in sys.argv:
         QTimer.singleShot(300, palette.present)
     sys.exit(app.exec_())
