@@ -5,25 +5,21 @@ import signal
 import sys
 import time
 
-import dbus
-import dbus.bus
-from dbus.mainloop.glib import DBusGMainLoop
 from PyQt5.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, QUrl, pyqtSignal
-from PyQt5.QtGui import QColor, QFontMetrics, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QRegion
+from PyQt5.QtGui import QColor, QFontMetrics, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QRegion
 from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkRequest
+from PyQt5.QtNetwork import QLocalServer, QLocalSocket
 from PyQt5.QtWidgets import (
     QApplication, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QScrollArea, QShortcut, QSizePolicy, QVBoxLayout, QWidget,
+    QMenu, QPushButton, QScrollArea, QShortcut, QSizePolicy, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
-MPRIS = "org.mpris.MediaPlayer2."
-PLAYER = "org.mpris.MediaPlayer2.Player"
+import system
+
 WIDTH = 190
 INNER = WIDTH - 24
 MARGIN = 14
-COMPONENT = "island_palette"
-ACTION = "toggle"
-DATA_DIR = os.path.expanduser("~/.local/share/island-palette")
+DATA_DIR = system.data_dir()
 TODO_FILE = os.path.join(DATA_DIR, "todos.json")
 
 STYLE = """
@@ -46,62 +42,6 @@ QPushButton:hover { background: #2c2c2e; }
 #undo:hover { background: #3a3a3c; }
 QToolTip { background: #2c2c2e; color: #ffffff; border: none; padding: 4px 8px; }
 """
-
-
-class Mpris:
-    def __init__(self):
-        self.bus = dbus.SessionBus()
-        self.name = None
-
-    def _obj(self, name):
-        return self.bus.get_object(name, "/org/mpris/MediaPlayer2")
-
-    def poll(self):
-        try:
-            names = [n for n in self.bus.list_names() if n.startswith(MPRIS)]
-        except dbus.DBusException:
-            return None
-        statuses = {}
-        for n in names:
-            try:
-                props = dbus.Interface(self._obj(n), "org.freedesktop.DBus.Properties")
-                statuses[n] = str(props.Get(PLAYER, "PlaybackStatus"))
-            except dbus.DBusException:
-                pass
-        playing = [n for n, s in statuses.items() if s == "Playing"]
-        if playing:
-            self.name = self.name if self.name in playing else playing[0]
-        elif self.name not in statuses:
-            paused = [n for n, s in statuses.items() if s == "Paused"]
-            self.name = paused[0] if paused else None
-        if not self.name:
-            return None
-        try:
-            props = dbus.Interface(self._obj(self.name), "org.freedesktop.DBus.Properties")
-            md = props.Get(PLAYER, "Metadata")
-            try:
-                pos = int(props.Get(PLAYER, "Position"))
-            except dbus.DBusException:
-                pos = 0
-        except dbus.DBusException:
-            return None
-        return {
-            "status": statuses.get(self.name, "Stopped"),
-            "title": str(md.get("xesam:title", "")),
-            "artist": ", ".join(str(a) for a in md.get("xesam:artist", [])),
-            "art": str(md.get("mpris:artUrl", "")),
-            "length": int(md.get("mpris:length", 0)),
-            "trackid": md.get("mpris:trackid"),
-            "pos": pos,
-        }
-
-    def call(self, method, *args):
-        if not self.name:
-            return
-        try:
-            getattr(dbus.Interface(self._obj(self.name), PLAYER), method)(*args)
-        except dbus.DBusException:
-            pass
 
 
 def label(text="", size=13, bold=False, muted=False):
@@ -237,7 +177,7 @@ class DeleteButton(QWidget):
         self.shown = False
         self.setFixedSize(20, 22)
         self.setCursor(Qt.PointingHandCursor)
-        self.setToolTip("Supprimer")
+        self.setToolTip("Delete")
 
     def set_shown(self, shown):
         if shown != self.shown:
@@ -434,7 +374,7 @@ class TodoList(QWidget):
         a.addWidget(AddIcon())
         self.input = QLineEdit()
         self.input.setObjectName("addInput")
-        self.input.setPlaceholderText("Nouvelle tâche")
+        self.input.setPlaceholderText("New task")
         self.input.returnPressed.connect(self.add)
         self.input.installEventFilter(self)
         a.addWidget(self.input, 1)
@@ -458,7 +398,7 @@ class TodoList(QWidget):
         self.scroll.setWidget(self.content)
         g.addWidget(self.scroll)
 
-        self.empty = label("Aucune tâche", 13, muted=True)
+        self.empty = label("No tasks", 13, muted=True)
         self.empty.setAlignment(Qt.AlignCenter)
         self.empty.setFixedHeight(48)
         g.addWidget(self.empty)
@@ -471,7 +411,7 @@ class TodoList(QWidget):
         self.toast_text = label(size=12, muted=True)
         self.toast_text.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         t.addWidget(self.toast_text, 1)
-        undo = QPushButton("Annuler")
+        undo = QPushButton("Undo")
         undo.setObjectName("undo")
         undo.setCursor(Qt.PointingHandCursor)
         undo.setFocusPolicy(Qt.NoFocus)
@@ -566,7 +506,7 @@ class TodoList(QWidget):
         self.items.remove(task)
         self.save()
         self.undo.append(task)
-        self.toast_text.setText("Supprimée")
+        self.toast_text.setText("Deleted")
         self.toast.show()
         self.toast_timer.start()
         self.refresh(focus_index=index if self.focusWidget() is not self.input else None)
@@ -641,7 +581,7 @@ class MediaBlock(QFrame):
     def __init__(self):
         super().__init__()
         self.setObjectName("block")
-        self.mpris = Mpris()
+        self.player = system.media_player()
         self.media = None
         self.art_url = None
         self.pos_base = (0, time.monotonic())
@@ -674,13 +614,13 @@ class MediaBlock(QFrame):
         lay.addLayout(txt, 1)
         self.btns = {}
         controls.addStretch()
-        for key, method in (("prev", "Previous"), ("play", "PlayPause"), ("next", "Next")):
+        for key, action in (("prev", "previous"), ("play", "toggle"), ("next", "next")):
             b = QPushButton()
             b.setIcon(media_icon(key))
             b.setIconSize(QSize(20, 20))
             b.setCursor(Qt.PointingHandCursor)
             b.setFocusPolicy(Qt.NoFocus)
-            b.clicked.connect(lambda _=False, m=method: (self.mpris.call(m), QTimer.singleShot(150, self.poll)))
+            b.clicked.connect(lambda _=False, a=action: (self.player.command(a), QTimer.singleShot(250, self.poll)))
             controls.addWidget(b)
             self.btns[key] = b
         controls.addStretch()
@@ -704,12 +644,12 @@ class MediaBlock(QFrame):
 
     def _seek(self, frac):
         m = self.media
-        if m and m["length"] and m["trackid"]:
-            self.mpris.call("SetPosition", m["trackid"], dbus.Int64(int(frac * m["length"])))
-            QTimer.singleShot(150, self.poll)
+        if m and m["length"]:
+            self.player.command("seek", int(frac * m["length"]))
+            QTimer.singleShot(250, self.poll)
 
     def poll(self):
-        self.media = self.mpris.poll()
+        self.media = self.player.poll()
         self.setVisible(bool(self.media))
         if not self.media:
             self.timer.stop()
@@ -724,18 +664,23 @@ class MediaBlock(QFrame):
         self.btns["play"].setIcon(media_icon("pause" if m["status"] == "Playing" else "play"))
         if m["art"] != self.art_url:
             self.art_url = m["art"]
-            if self.art_url:
+            if m.get("art_data"):
+                self._set_art(m["art_data"])
+            elif self.art_url.startswith(("http", "file")):
                 self.net.get(QNetworkRequest(QUrl(self.art_url)))
 
     def _art(self, reply):
+        self._set_art(reply.readAll())
+        reply.deleteLater()
+
+    def _set_art(self, data):
         pix = QPixmap()
-        if pix.loadFromData(reply.readAll()):
+        if pix.loadFromData(data):
             self.cover.setPixmap(rounded(pix, 40, 9))
             c = pix.toImage().scaled(1, 1, Qt.IgnoreAspectRatio, Qt.SmoothTransformation).pixelColor(0, 0)
             h, s, _v, _ = c.getHsvF()
             self.progress.tint = QColor.fromHsvF(max(h, 0), min(1, s * 1.2), 0.9)
             self.progress.update()
-        reply.deleteLater()
 
 
 class Spring:
@@ -754,6 +699,172 @@ class Spring:
 
 OPEN_SPRING = Spring(response=0.38, damping=0.72)
 CLOSE_SPRING = Spring(response=0.24, damping=0.95)
+
+AXO = [
+    ".d.d..........d.d.", "..dd.pppppppp.dd..", "ddd.pppppppppp.ddd", "...pppppppppppp...",
+    "dd.pwkppppppwkp.dd", "...pkkppppppkkp...", "dd.pcpppmmpppcp.dd", "....pppppppppp....",
+    "....ppbbbbbbpp....", "...ppbbbbbbbbpp...", "...p.pbbbbbbp.p...", "....pppppppppp....",
+    ".....pp....pp.....", ".....dd....dd.....",
+]
+AXO_COLORS = {k: QColor(v) for k, v in {
+    "p": "#F7A8C4", "d": "#D9537F", "k": "#2B1B24", "w": "#FFFFFF", "c": "#FF6F91", "m": "#8A2E4F",
+    "b": "#FCD9E5", "g": "#3A3A3C", "h": "#0A84FF", "l": "#C7C7CC", "n": "#0A84FF", "q": "#FF5C8A",
+    "e": "#34C759", "y": "#5E5CE6", "z": "#8E8E93", "W": "#FFFFFF",
+}.items()}
+HEART = ["c.c", "ccc", ".c."]
+NOTE_BLUE = [".nn", ".n.", ".n.", "nn.", "nn."]
+NOTE_PINK = [".qq", ".q.", ".q.", "qq.", "qq."]
+CODE = ["..e...e.e..", ".e....e..e.", "e....e....e", ".e..e....e.", "..e.e...e.."]
+ZZZ = ["zzzz", "..z.", ".z..", "zzzz"]
+GILLS = (
+    [(0, 1), (0, 3), (1, 2), (1, 3), (2, 0), (2, 1), (2, 2), (4, 0), (4, 1), (6, 0), (6, 1)],
+    [(0, 0), (0, 2), (1, 1), (1, 2), (2, 1), (2, 2), (4, 0), (4, 1), (6, 1)],
+)
+CODE_APPS = (
+    "code", "vscodium", "cursor", "jetbrains", "kate", "konsole", "kitty", "alacritty", "terminal", "terminator",
+    "xterm", "wezterm", "zed", "sublime", "emacs", "nvim", "claude", "yakuake", "tilix", "ghostty",
+)
+
+
+def fade_curve(p):
+    return 1.0 if p < 0.65 else max(0.0, (1 - p) / 0.35)
+
+
+class Axo:
+    PX = 3
+    HEIGHT_ABOVE = 24 * 3
+
+    def __init__(self):
+        self.poked = -10.0
+
+    @staticmethod
+    def _gills(g, frame):
+        for r in range(7):
+            for c in range(18):
+                if g[r][c] == "d":
+                    g[r][c] = "."
+        for r, c in GILLS[frame]:
+            g[r][c] = "d"
+            g[r][17 - c] = "d"
+
+    @staticmethod
+    def _legs(g, frame):
+        g[12] = list(".....pp....pp.....")
+        g[13] = ["."] * 18
+        for c in ([4, 5, 11, 12] if frame else [5, 6, 12, 13]):
+            g[13][c] = "d"
+
+    @staticmethod
+    def _close_eyes(g):
+        for c in (4, 5, 12, 13):
+            g[4][c] = "p"
+
+    @staticmethod
+    def _headphones(g):
+        for c in range(4, 14):
+            g[0][c] = "g"
+        for r, c in ((1, 3), (1, 14), (2, 3), (2, 14)):
+            g[r][c] = "g"
+        for r in (3, 4, 5):
+            g[r][2] = "h"
+            g[r][15] = "h"
+
+    def paint(self, p, ox, oy, t, pose, phones, alpha, decor=True):
+        g = [list(row) for row in AXO]
+        blink = (t % 3.4) < 0.14
+        hdx, dy, extras = 0, 0, []
+
+        if pose == "music":
+            self._gills(g, int(t * 4) % 2)
+            self._legs(g, int(t * 4) % 2)
+            self._close_eyes(g)
+            self._headphones(g)
+            hdx = (0, 1, 0, -1)[int(t / 0.25) % 4]
+            dy = -1 if int(t / 0.25) % 2 else 0
+            for off, col, note in ((0, 16, NOTE_BLUE), (0.33, -2, NOTE_PINK), (0.66, 15, NOTE_PINK)):
+                q = (t / 1.8 + off) % 1
+                extras.append((note, 1 - int(q * 12), col + round(math.sin(q * 6 + off * 9) * 1.5), fade_curve(q)))
+        elif pose == "code":
+            self._gills(g, int(t * 2) % 2)
+            self._legs(g, 0)
+            if blink:
+                self._close_eyes(g)
+            else:
+                for c in (4, 5, 12, 13):
+                    g[4][c] = "p"
+            for r in range(8, 12):
+                for c in range(5, 13):
+                    g[r][c] = "l"
+            g[9][8] = "z"
+            g[9][9] = "z" if int(t * 2) % 2 else "W"
+            tap = int(t * 8) % 2
+            g[10][3] = "p" if tap else "."
+            g[10][14] = "." if tap else "p"
+            if phones:
+                self._headphones(g)
+            dy = 0 if (t % 2.2) < 1.1 else -1
+            shown = min(11, int((t % 3) / 1.6 * 11))
+            extras.append(([row[:shown] for row in CODE], -8, 11, 1.0))
+            if shown < 11 or int(t * 3) % 2:
+                extras.append((["e"], -4, 11 + shown, 1.0))
+        elif pose == "night":
+            self._gills(g, int(t * 1.2) % 2)
+            self._legs(g, 0)
+            self._close_eyes(g)
+            g[6][9] = "p"
+            for c in range(5, 13):
+                g[0][c] = "w"
+            dy = 0 if (t % 3) < 1.5 else -1
+            sway = int(t * 1.2) % 2
+            extras.append((["......yyyyyy", ".......yyyyy", ".........yyyy", "...........yyy"], -4 + dy, 0, 1.0))
+            extras.append(((["ww", "ww"] if sway else [".ww", ".ww"]), -6 + dy, 14, 1.0))
+            for off in (0, 1 / 3, 2 / 3):
+                q = (t / 3.3 + off) % 1
+                extras.append((ZZZ, -4 - int(q * 8), 16 + int(q * 3), fade_curve(q) * 0.9))
+        else:
+            self._gills(g, int(t * 2.5) % 2)
+            self._legs(g, int(t * 1.6) % 2)
+            if blink:
+                self._close_eyes(g)
+            dy = 0 if (t % 1.8) < 0.9 else -1
+            q = (t % 2.6) / 2.6
+            extras.append((HEART, -3 - int(q * 7), 15 + round(math.sin(t * 3)), fade_curve(q)))
+
+        if t - self.poked < 0.35:
+            dy -= 2 if t - self.poked < 0.2 else 1
+            for c in (4, 5, 12, 13):
+                g[4][c] = "p"
+                g[5][c] = "p"
+            for r, c in ((5, 4), (4, 5), (5, 6), (5, 11), (4, 12), (5, 13)):
+                g[r][c] = "k"
+
+        px = self.PX
+        p.save()
+        p.setPen(Qt.NoPen)
+
+        def cell(x, y, ch, a):
+            color = AXO_COLORS.get(ch)
+            if color is not None:
+                p.setOpacity(alpha * a)
+                p.fillRect(QRectF(ox + x * px, oy + y * px, px, px), color)
+
+        for r in range(14):
+            hx = hdx if r <= 7 else 0
+            yy = dy if r < 12 else 0
+            for c in range(18):
+                if g[r][c] != ".":
+                    cell(c + hx, r + yy, g[r][c], 1.0)
+        if dy < 0:
+            for rr in range(12 + dy, 12):
+                for c in range(18):
+                    if g[11][c] != ".":
+                        cell(c, rr, g[11][c], 1.0)
+        for rows, r0, c0, a in (extras if decor else []):
+            for r, row in enumerate(rows):
+                for c, ch in enumerate(row):
+                    if ch != ".":
+                        cell(c0 + c, r0 + r, ch, a)
+        p.restore()
 
 
 class Palette(QWidget):
@@ -774,6 +885,11 @@ class Palette(QWidget):
         self.target = 0.0
         self.spring = OPEN_SPRING
         self.last = 0.0
+        self.axo = Axo()
+        self.pose = "idle"
+        self.phones = False
+        self.active_cls = ""
+        self.anim_timer = QTimer(self, interval=33, timeout=self.update)
 
         self.card = QFrame(self)
         self.card.setObjectName("card")
@@ -798,6 +914,20 @@ class Palette(QWidget):
     def _tick(self):
         if self.isVisible():
             self.media.poll()
+            self._update_pose()
+
+    def _update_pose(self):
+        music = bool(self.media.media) and self.media.media["status"] == "Playing"
+        hour = int(time.strftime("%H"))
+        self.phones = music
+        if any(app in self.active_cls for app in CODE_APPS):
+            self.pose = "code"
+        elif music:
+            self.pose = "music"
+        elif hour >= 23 or hour < 6:
+            self.pose = "night"
+        else:
+            self.pose = "idle"
 
     def eventFilter(self, obj, e):
         if obj is self.card and e.type() == QEvent.LayoutRequest:
@@ -808,10 +938,12 @@ class Palette(QWidget):
         h = self.card.sizeHint().height()
         self.card.resize(WIDTH, h)
         self.extra = int(h * 0.08)
+        self.bottom = self.FLARE + self.extra
+        self.top = max(self.bottom, Axo.HEIGHT_ABOVE + 8)
         w = self.PAD + WIDTH + self.GAP
-        wh = h + 2 * (self.FLARE + self.extra)
+        wh = h + self.top + self.bottom
         self.setFixedSize(w, wh)
-        self.move(self.geo.right() + 1 - w, self.geo.y() + (self.geo.height() - wh) // 2)
+        self.move(self.geo.right() + 1 - w, self.geo.y() + (self.geo.height() - h) // 2 - self.top)
         self._apply()
 
     def _shape_rect(self):
@@ -820,12 +952,12 @@ class Palette(QWidget):
         h = self.card.height()
         stretch = 0.28 + 0.72 * self.s
         sh = h * max(0.0, stretch)
-        cy = self.FLARE + self.extra + h / 2
+        cy = self.top + h / 2
         return QRectF(x0, cy - sh / 2, WIDTH, sh)
 
     def _apply(self):
         r = self._shape_rect()
-        top = self.FLARE + self.extra
+        top = self.top
         self.card.move(int(round(r.x())), top)
         self.card.setMask(QRegion(0, int(r.y() - top), WIDTH, int(r.height()) + 1))
         self.fade.setOpacity(max(0.0, min(1.0, (self.s - 0.4) / 0.45)))
@@ -842,6 +974,7 @@ class Palette(QWidget):
             if self.closing:
                 self.hide()
                 self.media.timer.stop()
+                self.anim_timer.stop()
                 self.closing = False
         self._apply()
 
@@ -884,6 +1017,21 @@ class Palette(QWidget):
         p.setBrush(QColor(0, 0, 0))
         p.drawPath(path)
 
+        ox, oy = self._axo_origin(rect)
+        alpha = max(0.0, min(1.0, (self.s - 0.5) / 0.4))
+        if alpha > 0:
+            p.setRenderHint(QPainter.Antialiasing, False)
+            self.axo.paint(p, ox, oy, time.monotonic(), self.pose, self.phones, alpha)
+
+    def _axo_origin(self, rect):
+        return round(rect.left() + 18), round(rect.top() - 12 * Axo.PX)
+
+    def mousePressEvent(self, e):
+        ox, oy = self._axo_origin(self._shape_rect())
+        if QRectF(ox, oy - 4 * Axo.PX, 18 * Axo.PX, 18 * Axo.PX).contains(e.pos()):
+            self.axo.poked = time.monotonic()
+        super().mousePressEvent(e)
+
     def toggle(self):
         if self.isVisible() and not self.closing:
             self.dismiss()
@@ -894,16 +1042,21 @@ class Palette(QWidget):
         self.generation += 1
         was_closing = self.closing and self.isVisible()
         self.closing = False
+        if not was_closing:
+            self.active_cls = system.active_app()
         self.media.poll()
+        self._update_pose()
         if not was_closing:
             self.s, self.v = 0.0, 0.0
         self._relayout()
         self.show()
         self.raise_()
         self.activateWindow()
+        system.bring_to_front(self)
         self.todo.input.setFocus()
         if self.media.media:
             self.media.timer.start()
+        self.anim_timer.start()
         self._go(1.0, OPEN_SPRING)
 
     def dismiss(self):
@@ -925,32 +1078,63 @@ class Palette(QWidget):
         super().changeEvent(e)
 
 
-class GlobalShortcut:
-    def __init__(self, keys, callback):
-        self.bus = dbus.bus.BusConnection(dbus.bus.BUS_SESSION, mainloop=DBusGMainLoop())
-        accel = dbus.Interface(self.bus.get_object("org.kde.kglobalaccel", "/kglobalaccel"), "org.kde.KGlobalAccel")
-        action = [COMPONENT, ACTION, "Island Palette", "Afficher / masquer le panneau"]
-        accel.doRegister(action)
-        code = QKeySequence(keys)[0]
-        accel.setShortcut(action, dbus.Array([dbus.Int32(code)], signature="i"), dbus.UInt32(0x2 | 0x4))
-        path = accel.getComponent(COMPONENT)
-        self.bus.add_signal_receiver(
-            lambda comp, act, _ts: callback() if act == ACTION else None,
-            signal_name="globalShortcutPressed", dbus_interface="org.kde.kglobalaccel.Component", path=path,
-        )
+def axo_icon():
+    icon = QIcon()
+    for size in (16, 22, 32, 48, 64, 128, 256):
+        img = QImage(size, size, QImage.Format_ARGB32)
+        img.fill(Qt.transparent)
+        axo = Axo()
+        axo.PX = max(1, size // 18)
+        p = QPainter(img)
+        axo.paint(p, (size - 18 * axo.PX) // 2, (size - 14 * axo.PX) // 2, 0.5, "idle", False, 1.0, decor=False)
+        p.end()
+        icon.addPixmap(QPixmap.fromImage(img))
+    return icon
 
 
 def main():
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     app = QApplication(sys.argv)
+    app.setApplicationName("FluidNote")
     app.setQuitOnLastWindowClosed(False)
+    server_name = "fluidnote-" + (os.environ.get("USER") or os.environ.get("USERNAME") or "user")
+    probe = QLocalSocket()
+    probe.connectToServer(server_name)
+    if probe.waitForConnected(300):
+        probe.write(b"toggle")
+        probe.waitForBytesWritten(300)
+        return
+    system.setup_app()
+    icon = axo_icon()
+    app.setWindowIcon(icon)
     palette = Palette(app.primaryScreen())
-    keys = os.environ.get("PALETTE_SHORTCUT", "Shift+Space")
+
+    server = QLocalServer(app)
+    QLocalServer.removeServer(server_name)
+    server.listen(server_name)
+    server.newConnection.connect(lambda: (server.nextPendingConnection(), palette.toggle()))
+
+    keys = os.environ.get("PALETTE_SHORTCUT")
     try:
-        palette.shortcut = GlobalShortcut(keys, palette.toggle)
-        print(f"Raccourci {keys} enregistré", file=sys.stderr)
-    except dbus.DBusException as e:
-        print("raccourci global indisponible:", e, file=sys.stderr)
+        palette.hotkey = system.Hotkey(keys or system.DEFAULT_SHORTCUT, None if keys else "Ctrl+Alt+N")
+        palette.hotkey.pressed.connect(palette.toggle)
+        hint = palette.hotkey.keys
+        print(f"Shortcut {hint} registered ({palette.hotkey.backend})", file=sys.stderr)
+    except Exception as e:
+        print("global shortcut unavailable:", e, file=sys.stderr)
+        hint = "no shortcut"
+
+    tray = QSystemTrayIcon(icon, app)
+    tray.setToolTip(f"FluidNote ({hint})")
+    menu = QMenu()
+    menu.addAction(f"Show FluidNote\t{hint}", palette.present)
+    menu.addSeparator()
+    menu.addAction("Quit", app.quit)
+    tray.setContextMenu(menu)
+    tray.activated.connect(lambda reason: palette.toggle() if reason == QSystemTrayIcon.Trigger else None)
+    tray.show()
+    palette.tray = tray
+
     if "--show" in sys.argv:
         QTimer.singleShot(300, palette.present)
     sys.exit(app.exec_())
